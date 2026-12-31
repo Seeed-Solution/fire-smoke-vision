@@ -1,4 +1,4 @@
-"""Generic config-driven SenseCraft Web Showcase server for vision_base apps."""
+"""Generic config-driven SenseCraft Web Showcase server for edge vision apps."""
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -158,6 +158,13 @@ class ShowcaseEngine:
             "payload": {},
         }
         self._switch_flag = False
+        self._stop_event = threading.Event()
+
+    def stop(self) -> None:
+        """Signal the background frame loop to stop cleanly."""
+        self._stop_event.set()
+        with self.lock:
+            self._switch_flag = True
 
     def switch_source(self, name: str) -> bool:
         with self.lock:
@@ -216,15 +223,15 @@ class ShowcaseEngine:
 
     def _interruptible_sleep(self, seconds: float) -> None:
         deadline = time.monotonic() + seconds
-        while time.monotonic() < deadline:
+        while time.monotonic() < deadline and not self._stop_event.is_set():
             with self.lock:
                 if self._switch_flag:
                     return
-            time.sleep(0.1)
+            self._stop_event.wait(0.05)
 
     def run_loop(self) -> None:
         colors = self.manifest.get("colors", {})
-        while True:
+        while not self._stop_event.is_set():
             with self.lock:
                 src_name = self.active_source
                 src_path = self.sources[src_name]
@@ -232,6 +239,8 @@ class ShowcaseEngine:
             reset = True
             try:
                 for frame_rgb, ts_s in self.frame_iter_fn(src_path):
+                    if self._stop_event.is_set():
+                        break
                     with self.lock:
                         if self._switch_flag:
                             break
@@ -263,7 +272,8 @@ class ShowcaseEngine:
                                 state[k] = v
                         self.latest_jpeg = jpg
                         self.latest_state = state
-                    time.sleep(1.0 / max(1.0, self.fps))
+                    if self._stop_event.wait(1.0 / max(1.0, self.fps)):
+                        break
             except Exception as exc:
                 safe_src = redact_url(src_path)
                 err_msg = str(exc).replace(src_path, safe_src)
