@@ -330,8 +330,11 @@ def test_f3_offline_status_survives_same_instance_and_resets_on_new_one(interrup
     ids = {"expected_device_id": "d", "expected_stream_id": "cam-01"}
     store = AlertStateStore()
 
-    def _status(online: bool, ts: int) -> bool:
-        return store.ingest_vb_status({"schema": "vb.status/1", "device_id": "d", "session_id": "sess-a", "online": online, "timestamp": ts}, **ids)
+    def _times() -> tuple[int, float]:
+        return store._vb_status_ts, store._vb_status_mono
+
+    def _status(online: bool, ts: int, now_mono: float) -> bool:
+        return store.ingest_vb_status({"schema": "vb.status/1", "device_id": "d", "session_id": "sess-a", "online": online, "timestamp": ts}, **ids, now_mono=now_mono)
 
     def _alert(iid: str, seq: int) -> bool:
         msg = {
@@ -344,28 +347,40 @@ def test_f3_offline_status_survives_same_instance_and_resets_on_new_one(interrup
     def _freshness(iid: str) -> str:
         return store.snapshot(instance_id=iid, stream_id="cam-01", ttl_s=5.0, now_mono=10.1)[1]
 
-    def _go_offline() -> None:
-        steps = [lambda: _status(False, 900), lambda: interrupt(store)]
-        for step in steps if lwt_first else reversed(steps):
-            step()
+    def _go_offline(online_times: tuple[int, float], lwt_mono: float) -> None:
+        """Deliver the LWT and the interruption in the chosen order, checking both status times at every step."""
+        offline_times = (online_times[0], lwt_mono)  # an LWT carries its older connect time, so the latest timestamp is kept
+        assert _times() == online_times
+        if lwt_first:
+            assert _status(False, 900, lwt_mono) and _times() == offline_times
+        before = _times()
+        interrupt(store)
+        assert _times() == before == (offline_times if lwt_first else online_times)
+        if not lwt_first:
+            assert _status(False, 900, lwt_mono)
+        assert _times() == offline_times
 
     store.sync_instance("A")
-    assert _status(True, 1000) and _alert("A", 1) and _freshness("A") == "live"
-    _go_offline()
+    assert _status(True, 1000, 1.0) and _alert("A", 1) and _freshness("A") == "live"
+    _go_offline((1000, 1.0), lwt_mono=2.0)
     store.sync_instance("A")
+    assert _times() == (1000, 2.0)
     assert _alert("A", 1) is False  # replayed seq is still rejected
     assert _alert("A", 2) and _freshness("A") == "stale"
-    assert _status(True, 1000) is False and _freshness("A") == "stale"  # replayed pre-offline heartbeat
-    assert _status(True, 2000) and _freshness("A") == "live"
+    assert _status(True, 1000, 3.0) is False and _freshness("A") == "stale"  # replayed pre-offline heartbeat
+    assert _times() == (1000, 2.0)  # a rejected status changes neither time
+    assert _status(True, 2000, 4.0) and _freshness("A") == "live"
 
-    _go_offline()
-    assert store._vb_status_mono > 0.0
+    _go_offline((2000, 4.0), lwt_mono=5.0)
+    assert store._vb_status_ts > 0 and store._vb_status_mono > 0.0
     store.sync_instance("B")
-    assert store._vb_status_mono == 0.0
+    assert _times() == (0, 0.0)
     assert _alert("B", 1) and _freshness("B") == "live"
-    assert _status(True, 3000) and store._vb_status_mono > 0.0
+
+    assert _status(True, 3000, 6.0) and _times() == (3000, 6.0)
+    assert store._vb_status_ts > 0 and store._vb_status_mono > 0.0
     store.clear_all()
-    assert store._vb_status_mono == 0.0
+    assert _times() == (0, 0.0)
 
 
 class _LoopbackMqttStub:
