@@ -26,7 +26,7 @@ COPY backends ./backends
 COPY tools ./tools
 COPY contracts ./contracts
 COPY ui ./ui
-COPY vision_base ./vision_base
+COPY sensecraft_showcase ./sensecraft_showcase
 COPY samples ./samples
 COPY pyproject.toml ./pyproject.toml
 

@@ -12,7 +12,7 @@ Cross-accelerator edge fire and smoke detection reference application for **Rock
 | `fire_smoke_core/` | Temporal sliding-window debouncer, 1 Hz batch payload builder, and MQTT publisher (pure Python) |
 | `backends/` | Single-threaded frame reader (`sources.py`) and YOLO backends (`onnx_yolo`, `rknn_yolo`, `trt_yolo`) |
 | `ui/` | SenseCraft Web Showcase runner (`server.py` + `manifest.json`) with live overlay and RTSP configuration |
-| `vision_base/` | Lightweight SenseCraft Web Showcase UI server (`zh` / `en`) |
+| `sensecraft_showcase/` | Lightweight SenseCraft Web Showcase UI server (`zh` / `en`) |
 | `boards/` | Reference board configs and Docker Compose files (`rk3576`, `rk3588`, `orin-nx`) |
 | `tools/` | Dataset preparation, training, static ONNX/RKNN export, and headless CLI runner |
 | `tests/` | Contract, debouncer, decoder parity, MQTT publisher, and RTSP tests |

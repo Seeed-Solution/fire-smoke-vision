@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Fire & Smoke showcase runner powered by `vision_base.showcase`."""
+"""Fire & Smoke showcase runner powered by `sensecraft_showcase`."""
 from __future__ import annotations
 
 import argparse
@@ -12,16 +12,13 @@ from typing import Any
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-VISION_BASE_PY = ROOT.parent / "retail-vision" / "core-py"
-if VISION_BASE_PY.exists():
-    sys.path.insert(0, str(VISION_BASE_PY))
 
 import yaml
 
 from backends.rknn_common import detect_rk_soc
 from backends.sources import iter_frames, redact_source_url, validate_rtsp_url
 from fire_smoke_core import BatchPublisher, TemporalDebouncer, build_payload
-from vision_base.showcase import OverlayBox, run_showcase
+from sensecraft_showcase import OverlayBox, run_showcase
 
 _MQTT_DISABLED_VALUES = {"none", "off", "disabled", "false"}
 

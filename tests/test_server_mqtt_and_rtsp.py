@@ -17,7 +17,7 @@ import pytest
 from backends.sources import iter_frames, redact_source_url, validate_rtsp_url
 from fire_smoke_core import BatchPublisher, DetectionBox, TemporalDebouncer, build_payload
 import ui.server as ui_server
-from vision_base.showcase.server import ShowcaseEngine, make_handler
+from sensecraft_showcase.server import OverlayBox, ShowcaseEngine, make_handler
 
 
 class _FakeMqttClient:
@@ -258,3 +258,237 @@ def test_showcase_run_loop_survives_rtsp_failure_without_leaking_creds():
     err = engine.latest_state.get("source_error") or ""
     assert "LeakCheck99" not in err
     assert "***@192.0.2.99:554" in err
+
+
+def _make_stub_fire_step():
+    debouncer = TemporalDebouncer(window_size=3, min_hits=1, min_confidence=0.35, cooldown_s=5.0)
+
+    def _step(frame_rgb, ts_s: float, reset: bool):
+        dets = [DetectionBox(1, "fire", 0.88, 4.0, 4.0, 24.0, 24.0)]
+        h, w = frame_rgb.shape[:2]
+        alarm = debouncer.update(dets, ts_s)
+        payload = build_payload("stub-rk3576", "cam-01", w, h, dets, alarm, 1700000000000)
+        boxes = [OverlayBox(d.label, d.confidence, d.x1, d.y1, d.x2, d.y2) for d in dets]
+        return payload, boxes, {}
+
+    return _step
+
+
+def test_http_contract_with_samples_and_frame_503_to_200(tmp_path, monkeypatch):
+    """Startup matrix Case 1 (fire-smoke :8082): bundled samples, HTTP endpoints, 503->200 frame."""
+    import numpy as np
+
+    samples_dir = tmp_path / "samples"
+    samples_dir.mkdir()
+    (samples_dir / "demo_fire.mp4").write_bytes(b"stub-mp4")
+    state_file = tmp_path / "state" / "rtsp_source.json"
+    monkeypatch.setattr(ui_server, "ROOT", tmp_path)
+    monkeypatch.delenv("RTSP_URL", raising=False)
+    monkeypatch.setenv("RTSP_STATE_PATH", str(state_file))
+
+    sources = ui_server._resolve_sources(None)
+    assert list(sources.keys()) == ["demo_fire"]
+
+    release_frame = threading.Event()
+    frame_done = threading.Event()
+    stop_gen = threading.Event()
+
+    def _stub_frames(_src: str):
+        release_frame.wait(timeout=5.0)
+        if stop_gen.is_set():
+            return
+        yield np.full((32, 48, 3), 120, dtype=np.uint8), 1.0
+        frame_done.set()
+        while not stop_gen.wait(0.05):
+            yield np.full((32, 48, 3), 120, dtype=np.uint8), 1.2
+
+    manifest = json.loads((Path(__file__).resolve().parents[1] / "ui" / "manifest.json").read_text(encoding="utf-8"))
+    engine = ShowcaseEngine(
+        manifest=manifest,
+        sources=sources,
+        frame_iter_fn=_stub_frames,
+        step_fn=_make_stub_fire_step(),
+        backend_label="STUB · fire-smoke",
+        fps=10.0,
+        on_rtsp_update=ui_server._save_persisted_rtsp,
+    )
+    loop_thread = threading.Thread(target=engine.run_loop, daemon=True)
+    loop_thread.start()
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(engine))
+    port = srv.server_address[1]
+    http_thread = threading.Thread(target=srv.serve_forever, daemon=True)
+    http_thread.start()
+    try:
+        with urlopen(f"http://127.0.0.1:{port}/") as resp:
+            assert resp.status == 200
+            assert b"html" in resp.read().lower()
+        with urlopen(f"http://127.0.0.1:{port}/tokens.css") as resp:
+            assert resp.status == 200
+            assert b"--" in resp.read()
+        with urlopen(f"http://127.0.0.1:{port}/api/manifest") as resp:
+            assert resp.status == 200
+            assert json.loads(resp.read().decode("utf-8"))["title"] == manifest["title"]
+        with urlopen(f"http://127.0.0.1:{port}/api/state") as resp:
+            assert resp.status == 200
+            st0 = json.loads(resp.read().decode("utf-8"))
+            assert st0["active_source"] == "demo_fire"
+        # Before first frame is processed, /api/frame.jpg returns 503
+        with pytest.raises(HTTPError) as exc_info:
+            urlopen(f"http://127.0.0.1:{port}/api/frame.jpg")
+        assert exc_info.value.code == 503
+
+        release_frame.set()
+        assert frame_done.wait(timeout=3.0)
+        jpg_bytes = b""
+        for _ in range(40):
+            try:
+                with urlopen(f"http://127.0.0.1:{port}/api/frame.jpg") as resp:
+                    assert resp.status == 200
+                    jpg_bytes = resp.read()
+                    break
+            except HTTPError as err:
+                assert err.code == 503
+                threading.Event().wait(0.05)
+        assert jpg_bytes.startswith(b"\xff\xd8")
+
+        secret_url = "rtsp://ops:ContractPass1@192.0.2.31:554/stream"  # synthetic test credentials
+        req = Request(
+            f"http://127.0.0.1:{port}/api/rtsp",
+            data=json.dumps({"url": secret_url}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urlopen(req) as resp:
+            body = json.loads(resp.read().decode("utf-8"))
+        assert body["ok"] is True
+        assert body["active_source"] == "rtsp"
+        assert "ContractPass1" not in json.dumps(body)
+        assert body["rtsp_url_redacted"] == "rtsp://***@192.0.2.31:554/stream"
+    finally:
+        stop_gen.set()
+        release_frame.set()
+        engine.stop()
+        srv.shutdown()
+        srv.server_close()
+        loop_thread.join(timeout=2.0)
+        http_thread.join(timeout=2.0)
+        assert not loop_thread.is_alive(), "background frame loop thread leaked"
+        assert not http_thread.is_alive(), "HTTP server thread leaked"
+
+
+def test_http_contract_missing_samples_with_rtsp_url(tmp_path, monkeypatch):
+    """Startup matrix Case 2 (fire-smoke :8082): empty samples/ + RTSP_URL switches to rtsp."""
+    import numpy as np
+
+    (tmp_path / "samples").mkdir()
+    state_file = tmp_path / "state" / "rtsp_source.json"
+    rtsp_url = "rtsp://ops:RtspCase2@192.0.2.32:554/live"  # synthetic test credentials
+    monkeypatch.setattr(ui_server, "ROOT", tmp_path)
+    monkeypatch.setenv("RTSP_URL", rtsp_url)
+    monkeypatch.setenv("RTSP_STATE_PATH", str(state_file))
+
+    sources = ui_server._resolve_sources(None)
+    assert sources == {"rtsp": rtsp_url}
+
+    seen: list[str] = []
+    ready = threading.Event()
+    stop_gen = threading.Event()
+
+    def _stub_frames(src: str):
+        seen.append(src)
+        if stop_gen.is_set():
+            return
+        yield np.zeros((32, 32, 3), dtype=np.uint8), 0.5
+        ready.set()
+        while not stop_gen.wait(0.05):
+            yield np.zeros((32, 32, 3), dtype=np.uint8), 0.7
+
+    engine = ShowcaseEngine(
+        manifest={"title": {"en": "Fire Smoke"}},
+        sources=sources,
+        frame_iter_fn=_stub_frames,
+        step_fn=_make_stub_fire_step(),
+        backend_label="STUB",
+        fps=10.0,
+    )
+    loop_thread = threading.Thread(target=engine.run_loop, daemon=True)
+    loop_thread.start()
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(engine))
+    port = srv.server_address[1]
+    http_thread = threading.Thread(target=srv.serve_forever, daemon=True)
+    http_thread.start()
+    try:
+        assert ready.wait(timeout=3.0)
+        assert seen == [rtsp_url]
+        jpg_bytes = b""
+        for _ in range(40):
+            try:
+                with urlopen(f"http://127.0.0.1:{port}/api/frame.jpg") as resp:
+                    assert resp.status == 200
+                    jpg_bytes = resp.read()
+                    break
+            except HTTPError:
+                threading.Event().wait(0.05)
+        assert jpg_bytes.startswith(b"\xff\xd8")
+        with urlopen(f"http://127.0.0.1:{port}/api/state") as resp:
+            st = json.loads(resp.read().decode("utf-8"))
+        assert st["active_source"] == "rtsp"
+        assert "RtspCase2" not in json.dumps(st)
+        assert st["rtsp_url_redacted"] == "rtsp://***@192.0.2.32:554/live"
+    finally:
+        stop_gen.set()
+        engine.stop()
+        srv.shutdown()
+        srv.server_close()
+        loop_thread.join(timeout=2.0)
+        http_thread.join(timeout=2.0)
+        assert not loop_thread.is_alive(), "background frame loop thread leaked"
+        assert not http_thread.is_alive(), "HTTP server thread leaked"
+
+
+def test_http_contract_missing_samples_without_rtsp_raises_runtime_error(tmp_path, monkeypatch):
+    """Startup matrix Case 3 (fire-smoke :8082): no samples & no RTSP_URL raises explicit RuntimeError."""
+    (tmp_path / "samples").mkdir()
+    state_file = tmp_path / "state" / "rtsp_source.json"
+    monkeypatch.setattr(ui_server, "ROOT", tmp_path)
+    monkeypatch.delenv("RTSP_URL", raising=False)
+    monkeypatch.setenv("RTSP_STATE_PATH", str(state_file))
+
+    with pytest.raises(RuntimeError, match=r"No --source, RTSP_URL, or bundled samples/\*\.mp4 found"):
+        ui_server._resolve_sources(None)
+
+
+def test_cli_entrypoint_default_port_8082_and_explicit_override(tmp_path, monkeypatch):
+    """Verify real ui_server.main() passes default port 8082 to run_showcase and respects --port."""
+    board_cfg = tmp_path / "board.yaml"
+    board_cfg.write_text(
+        "device_id: test-rk3576\nstream_id: cam-01\nbackend: onnx\nmodel_path: /tmp/fake.onnx\n",
+        encoding="utf-8",
+    )
+    captured: list[dict] = []
+
+    class _StubDetector:
+        def detect(self, _frame):
+            return []
+
+    monkeypatch.setattr(ui_server, "_make_detector", lambda _b, _c: _StubDetector())
+    monkeypatch.setattr(ui_server, "run_showcase", lambda **kwargs: captured.append(kwargs))
+    monkeypatch.delenv("MODEL_PATH", raising=False)
+
+    # Default port without --port
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["server.py", "--board", str(board_cfg), "--source", "demo=demo.mp4", "--mqtt", "none"],
+    )
+    ui_server.main()
+    assert captured[-1]["port"] == 8082
+
+    # Explicit --port override
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["server.py", "--board", str(board_cfg), "--source", "demo=demo.mp4", "--mqtt", "none", "--port", "9092"],
+    )
+    ui_server.main()
+    assert captured[-1]["port"] == 9092
