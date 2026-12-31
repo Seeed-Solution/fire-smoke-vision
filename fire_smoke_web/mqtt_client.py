@@ -104,6 +104,8 @@ class AlertStateStore:
         self._vb_status_mono: float = 0.0
         self._infer_ms_p50: float = 0.0
         self._active_instance_id: str = ""
+        # Last non-empty instance; survives the "" phase of a switch and transient UDS outages
+        self._last_instance_id: str = ""
         self.rejected_count = 0
 
     def sync_instance(self, instance_id: str) -> None:
@@ -113,6 +115,11 @@ class AlertStateStore:
                 self._active_instance_id = instance_id
                 self._alerts = {k: v for k, v in self._alerts.items() if instance_id and k[0] == instance_id}
                 if instance_id:
+                    if self._last_instance_id and instance_id != self._last_instance_id:
+                        # The replaced instance's online=false must not keep the new one stale until its first heartbeat
+                        self._vb_online = None
+                        self._vb_session_id = None
+                    self._last_instance_id = instance_id
                     # Only drop progress records belonging to OTHER (retired) generations
                     self._max_seen_seq = {k: v for k, v in self._max_seen_seq.items() if k[0] == instance_id}
                 else:
@@ -137,6 +144,7 @@ class AlertStateStore:
         with self._mu:
             self._alerts.clear()
             self._max_seen_seq.clear()
+            self._last_instance_id = ""
             self._vb_online = None
             self._vb_session_id = None
             self._retired_sessions.clear()

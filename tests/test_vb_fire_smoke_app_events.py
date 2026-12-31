@@ -306,6 +306,27 @@ def test_m03_async_mqtt_connect_shared_close_budget_and_m05_store_semantics() ->
     assert store.ingest_alert({**alert, "seq": 6, "timestamp": 2000}, expected_device_id="d", expected_stream_id="cam-01", expected_instance_id="iid-m05", now_mono=100.0) is True
     assert store.snapshot(instance_id="iid-m05", stream_id="cam-01", ttl_s=5.0, now_mono=101.0)[1] == "live"
 
+    # F3: the old instance's online=false must not keep the new instance stale, whether or not "" / an outage was seen in between
+    ids = {"expected_device_id": "d", "expected_stream_id": "cam-01"}
+    offline = {"schema": "vb.status/1", "device_id": "d", "session_id": "sess-old", "online": False, "timestamp": 1000}
+    for between in (lambda s: None, lambda s: s.sync_instance(""), lambda s: s.clear_display()):
+        sw = AlertStateStore()
+        sw.sync_instance("iid-old")
+        assert sw.ingest_vb_status({**offline, "online": True}, **ids) is True
+        between(sw)
+        assert sw.ingest_vb_status(offline, **ids) is True
+        sw.sync_instance("iid-new")
+        new_alert = {**alert, "instance_id": "iid-new", "seq": 1}
+        assert sw.ingest_alert(new_alert, **ids, expected_instance_id="iid-new", now_mono=10.0) is True
+        assert sw.snapshot(instance_id="iid-new", stream_id="cam-01", ttl_s=5.0, now_mono=10.1)[1] == "live"
+        # Same instance: its own LWT still wins, also across a repeated sync and a transient outage
+        assert sw.ingest_vb_status({**offline, "session_id": "sess-new", "online": True, "timestamp": 2000}, **ids) is True
+        between(sw)
+        assert sw.ingest_vb_status({**offline, "session_id": "sess-new", "timestamp": 1900}, **ids) is True
+        sw.sync_instance("iid-new")
+        assert sw.ingest_alert({**new_alert, "seq": 2}, **ids, expected_instance_id="iid-new", now_mono=11.0) is True
+        assert sw.snapshot(instance_id="iid-new", stream_id="cam-01", ttl_s=5.0, now_mono=11.1)[1] == "stale"
+
     # M05 publisher: reconnect after offline_resync_s MUST NOT reset age of an already-expired record!
     reconn_cli = _FakeMqtt(connected=False)
     pub_exp = AlertPublisher(host="127.0.0.1", port=1883, client_id="cid-exp", topic_prefix="t", mqtt_client_factory=lambda **kw: reconn_cli, ttl_s=0.06, offline_resync_s=0.08)
@@ -334,6 +355,8 @@ class _LoopbackMqttStub:
         self.port = self.srv.getsockname()[1]
         self.received: list[tuple[str, int, dict[str, Any], float]] = []
         self.recv_evt = threading.Event()
+        self.subscribed: list[str] = []
+        self.disconnects = 0
         self._stop = threading.Event()
         self._mu = threading.Lock()
         self._conns: list[socket.socket] = []
@@ -402,9 +425,14 @@ class _LoopbackMqttStub:
                         with self._mu:
                             self.received.append((topic, qos, payload, time.monotonic()))
                         self.recv_evt.set()
+                    elif ptype == 8:  # SUBSCRIBE (single filter) -> SUBACK with the requested QoS
+                        tlen = struct.unpack_from(">H", body, 2)[0]
+                        conn.sendall(bytes([0x90, 0x03]) + body[:2] + body[-1:])
+                        self.subscribed.append(body[4 : 4 + tlen].decode("utf-8"))
                     elif ptype == 12:  # PINGREQ -> PINGRESP
                         conn.sendall(bytes([0xD0, 0x00]))
                     elif ptype == 14:  # DISCONNECT
+                        self.disconnects += 1
                         return
         except OSError:
             pass
