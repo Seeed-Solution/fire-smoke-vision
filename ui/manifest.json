@@ -1,0 +1,26 @@
+{
+  "title": {
+    "zh": "明火与烟雾智能监测面板",
+    "en": "Fire & Smoke Edge Vision Monitor"
+  },
+  "subtitle": "vision-app-base · fire_smoke.alert/1",
+  "colors": {
+    "fire": "#ff4d4f",
+    "smoke": "#e37318"
+  },
+  "labels": {
+    "fire": { "zh": "明火", "en": "fire" },
+    "smoke": { "zh": "烟雾", "en": "smoke" }
+  },
+  "status": {
+    "normal": { "zh": "正常监测", "en": "NORMAL" },
+    "warning": { "zh": "疑似目标确认中", "en": "Verifying" },
+    "danger": { "zh": "明火/烟雾告警", "en": "FIRE / SMOKE ALERT" }
+  },
+  "kpis": [
+    { "path": "payload.alarm.fire_count", "label": { "zh": "明火目标", "en": "Fire Detections" }, "format": "int" },
+    { "path": "payload.alarm.smoke_count", "label": { "zh": "烟雾目标", "en": "Smoke Detections" }, "format": "int" },
+    { "path": "payload.alarm.max_confidence", "label": { "zh": "最高置信度", "en": "Max Confidence" }, "format": "float2" },
+    { "path": "payload.alarm.consecutive_hits", "label": { "zh": "连续命中帧", "en": "Consecutive Hits" }, "format": "int" }
+  ]
+}

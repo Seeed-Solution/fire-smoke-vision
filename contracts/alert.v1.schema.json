@@ -1,0 +1,50 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "FireSmokeAlertBatchV1",
+  "type": "object",
+  "required": ["schema", "device_id", "stream_id", "timestamp", "frame_width", "frame_height", "alarm", "detections"],
+  "properties": {
+    "schema": { "const": "fire_smoke.alert/1" },
+    "device_id": { "type": "string", "minLength": 1 },
+    "stream_id": { "type": "string", "minLength": 1 },
+    "timestamp": { "type": "integer", "minimum": 0 },
+    "frame_width": { "type": "integer", "minimum": 1 },
+    "frame_height": { "type": "integer", "minimum": 1 },
+    "alarm": {
+      "type": "object",
+      "required": ["active", "fire_count", "smoke_count", "max_confidence", "consecutive_hits"],
+      "properties": {
+        "active": { "type": "boolean" },
+        "fire_count": { "type": "integer", "minimum": 0 },
+        "smoke_count": { "type": "integer", "minimum": 0 },
+        "max_confidence": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+        "consecutive_hits": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "detections": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["slot", "label", "class_id", "confidence", "cx_pct", "cy_pct", "bbox"],
+        "properties": {
+          "slot": { "type": "integer", "minimum": 0 },
+          "label": { "enum": ["fire", "smoke"] },
+          "class_id": { "type": "integer", "minimum": 0 },
+          "confidence": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+          "cx_pct": { "type": "number", "minimum": 0.0, "maximum": 100.0 },
+          "cy_pct": { "type": "number", "minimum": 0.0, "maximum": 100.0 },
+          "bbox": {
+            "type": "object",
+            "required": ["x", "y", "w", "h"],
+            "properties": {
+              "x": { "type": "number" },
+              "y": { "type": "number" },
+              "w": { "type": "number", "minimum": 0.0 },
+              "h": { "type": "number", "minimum": 0.0 }
+            }
+          }
+        }
+      }
+    }
+  }
+}
