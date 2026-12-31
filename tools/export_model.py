@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import os
 from pathlib import Path
+import tempfile
 from typing import Sequence
 
 
@@ -60,10 +61,10 @@ def export_dfl6_onnx(pt_path: str, out_onnx: str | None = None, imgsz: int = 640
     return target
 
 
-def find_score_conv_output_names(
+def find_score_conv_hybrid_pairs(
     onnx_path: str, score_outputs: Sequence[str] = ("score0", "score1", "score2")
-) -> list[str]:
-    """Return the 3 ONNX Conv output tensor names feeding score0..2 for hybrid FP16."""
+) -> list[list[str]]:
+    """Return [[in_tensor, out_tensor], ...] for the 3 Conv nodes feeding score0..2 (rknn-toolkit2 custom_hybrid)."""
     import onnx
 
     model = onnx.load(onnx_path)
@@ -72,7 +73,7 @@ def find_score_conv_output_names(
     targets = [name for name in score_outputs if name in graph_outputs]
     if len(targets) != 3:
         raise ValueError(f"Expected 3 score outputs {list(score_outputs)}, found {graph_outputs}")
-    conv_outputs: list[str] = []
+    pairs: list[list[str]] = []
     for out_name in targets:
         cur, visited, found = out_name, set(), None
         while cur and cur not in visited:
@@ -81,13 +82,22 @@ def find_score_conv_output_names(
             if node is None:
                 break
             if node.op_type == "Conv":
-                found = node.output[0]
+                if not node.input:
+                    raise ValueError(f"Conv producer for {out_name!r} has no input tensor")
+                found = [str(node.input[0]), str(node.output[0])]
                 break
             cur = node.input[0] if node.input else ""
         if found is None:
             raise ValueError(f"No Conv producer found for score output {out_name!r}")
-        conv_outputs.append(found)
-    return conv_outputs
+        pairs.append(found)
+    return pairs
+
+
+def find_score_conv_output_names(
+    onnx_path: str, score_outputs: Sequence[str] = ("score0", "score1", "score2")
+) -> list[str]:
+    """Return the 3 ONNX Conv output tensor names feeding score0..2 for hybrid FP16."""
+    return [pair[1] for pair in find_score_conv_hybrid_pairs(onnx_path, score_outputs)]
 
 
 def build_hybrid_quantize_config(
@@ -124,7 +134,9 @@ def convert_rknn(
     if quant_algo not in {"normal", "mmse"}:
         raise ValueError(f"Unsupported quant_algo: {quant_algo}")
     do_quant = quantize in {"int8", "hybrid_score_fp16"}
-    dataset = _validate_calib_list(calib_list, quantize) if do_quant else None
+    onnx_abs = str(Path(onnx_path).resolve())
+    out_abs = str(Path(out_rknn).resolve())
+    dataset = str(Path(_validate_calib_list(calib_list, quantize)).resolve()) if do_quant else None
 
     rknn = RKNN()
     try:
@@ -135,24 +147,47 @@ def convert_rknn(
             "optimization_level": 3,
         }
         if do_quant:
-            cfg_kwargs.update({"quantized_dtype": "w8a8", "quantized_algorithm": quant_algo})
-        rknn.config(**cfg_kwargs)
-        if rknn.load_onnx(model=onnx_path) != 0:
+            cfg_kwargs.update({
+                "quantized_dtype": "w8a8",
+                "quantized_algorithm": quant_algo,
+                "quantized_method": "channel",
+            })
+        if rknn.config(**cfg_kwargs) != 0:
+            raise RuntimeError("rknn.config failed")
+        if rknn.load_onnx(model=onnx_abs) != 0:
             raise RuntimeError("load_onnx failed")
         if quantize == "hybrid_score_fp16":
-            custom = build_hybrid_quantize_config(onnx_path)
-            if rknn.hybrid_quantization_step1(dataset=dataset, proposal=False, custom_quantize_layers=custom) != 0:
-                raise RuntimeError("hybrid_quantization_step1 failed")
-            stem = Path(onnx_path).stem
-            if rknn.hybrid_quantization_step2(
-                model_input=f"{stem}.model",
-                data_input=f"{stem}.data",
-                model_quantization_cfg=f"{stem}.quantization.cfg",
-            ) != 0:
-                raise RuntimeError("hybrid_quantization_step2 failed")
-        elif rknn.build(do_quantization=do_quant, dataset=dataset) != 0:
-            raise RuntimeError("rknn.build failed")
-        if rknn.export_rknn(out_rknn) != 0:
+            custom_hybrid = find_score_conv_hybrid_pairs(onnx_abs)
+            stem = Path(onnx_abs).stem
+            orig_cwd = os.getcwd()
+            with tempfile.TemporaryDirectory(prefix="rknn-hybrid-") as tmp_dir:
+                os.chdir(tmp_dir)
+                try:
+                    if rknn.hybrid_quantization_step1(
+                        dataset=dataset,
+                        proposal=False,
+                        custom_hybrid=custom_hybrid,
+                    ) != 0:
+                        raise RuntimeError("hybrid_quantization_step1 failed")
+                    cfg_file = Path(tmp_dir) / f"{stem}.quantization.cfg"
+                    if not cfg_file.is_file():
+                        raise RuntimeError(f"hybrid_quantization_step1 did not generate {cfg_file}")
+                    if rknn.hybrid_quantization_step2(
+                        model_input=str(Path(tmp_dir) / f"{stem}.model"),
+                        data_input=str(Path(tmp_dir) / f"{stem}.data"),
+                        model_quantization_cfg=str(cfg_file),
+                    ) != 0:
+                        raise RuntimeError("hybrid_quantization_step2 failed")
+                finally:
+                    os.chdir(orig_cwd)
+        elif do_quant:
+            if rknn.build(do_quantization=True, dataset=dataset) != 0:
+                raise RuntimeError("rknn.build failed")
+        else:
+            if rknn.build(do_quantization=False) != 0:
+                raise RuntimeError("rknn.build failed")
+        Path(out_abs).parent.mkdir(parents=True, exist_ok=True)
+        if rknn.export_rknn(out_abs) != 0:
             raise RuntimeError("export_rknn failed")
     finally:
         rknn.release()

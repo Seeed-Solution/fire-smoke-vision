@@ -39,7 +39,12 @@ from tools.eval_fire_smoke_parity import (
     main as eval_cli_main,
     match_detections_greedy,
 )
-from tools.export_model import build_hybrid_quantize_config, find_score_conv_output_names
+from tools.export_model import (
+    build_hybrid_quantize_config,
+    convert_rknn,
+    find_score_conv_hybrid_pairs,
+    find_score_conv_output_names,
+)
 
 ROOT = Path(__file__).resolve().parents[1]
 SCHEMA = json.loads((ROOT / "contracts" / "alert.v1.schema.json").read_text(encoding="utf-8"))
@@ -329,7 +334,7 @@ def test_b02_three_boards_decoder_m07_m08_validation_and_real_vb_load(tmp_path: 
     ]
 
 
-def test_export_model_hybrid_score_conv_selection(tmp_path: Path) -> None:
+def test_export_model_hybrid_score_conv_selection(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     inp = helper.make_tensor_value_info("images", TensorProto.FLOAT, [1, 3, 64, 64])
     nodes, inits, outputs = [], [], []
     for i, stride in enumerate((8, 16, 32)):
@@ -343,8 +348,92 @@ def test_export_model_hybrid_score_conv_selection(tmp_path: Path) -> None:
     model = helper.make_model(helper.make_graph(nodes, "dfl6", [inp], outputs, initializer=inits), opset_imports=[helper.make_opsetid("", 17)])
     p = tmp_path / "dfl6.onnx"
     onnx.save(model, str(p))
+    expected_pairs = [["images", "score0"], ["images", "score1"], ["images", "score2"]]
+    assert find_score_conv_hybrid_pairs(str(p)) == expected_pairs
     assert find_score_conv_output_names(str(p)) == ["score0", "score1", "score2"]
     assert build_hybrid_quantize_config(str(p)) == {"score0": "float16", "score1": "float16", "score2": "float16"}
+
+    # Verify convert_rknn matches exact rknn-toolkit2 2.3.2 RKNN.hybrid_quantization_step1/step2/build signatures
+    import types
+    calls: list[tuple[str, dict]] = []
+
+    class _StrictRknn232:
+        def config(self, mean_values=None, std_values=None, quantized_dtype="w8a8", quantized_algorithm="normal", quantized_method="channel", target_platform=None, optimization_level=3):
+            calls.append(("config", {"target_platform": target_platform, "quantized_dtype": quantized_dtype, "quantized_algorithm": quantized_algorithm, "quantized_method": quantized_method}))
+            return 0
+
+        def load_onnx(self, model, inputs=None, input_size_list=None, input_initial_val=None, outputs=None):
+            calls.append(("load_onnx", {"model": model}))
+            return 0
+
+        def hybrid_quantization_step1(self, dataset="dataset.txt", rknn_batch_size=None, proposal=False, proposal_dataset_size=1, custom_hybrid=None):
+            calls.append(("step1", {"dataset": dataset, "proposal": proposal, "custom_hybrid": custom_hybrid}))
+            stem = Path(p).stem
+            Path(f"{stem}.model").write_text("m", encoding="utf-8")
+            Path(f"{stem}.data").write_text("d", encoding="utf-8")
+            Path(f"{stem}.quantization.cfg").write_text("custom_quantize_layers: {}\n", encoding="utf-8")
+            return 0
+
+        def hybrid_quantization_step2(self, model_input, data_input, model_quantization_cfg):
+            assert Path(model_input).is_file() and Path(data_input).is_file() and Path(model_quantization_cfg).is_file()
+            calls.append(("step2", {"model_input": model_input, "data_input": data_input, "cfg": model_quantization_cfg}))
+            return 0
+
+        def build(self, do_quantization=True, dataset=None, rknn_batch_size=None, auto_hybrid=False):
+            calls.append(("build", {"do_quantization": do_quantization, "dataset": dataset}))
+            return 0
+
+        def export_rknn(self, export_path, **kwargs):
+            Path(export_path).write_bytes(b"rknn")
+            calls.append(("export", {"export_path": export_path}))
+            return 0
+
+        def release(self):
+            calls.append(("release", {}))
+
+    rknn_pkg = types.ModuleType("rknn")
+    rknn_api = types.ModuleType("rknn.api")
+    rknn_api.RKNN = _StrictRknn232  # type: ignore[attr-defined]
+    rknn_pkg.api = rknn_api  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "rknn", rknn_pkg)
+    monkeypatch.setitem(sys.modules, "rknn.api", rknn_api)
+
+    # Verify _StrictRknn232 matches exact rknn-toolkit2 2.3.2 signature (no custom_quantize_layers kwarg)
+    import inspect
+    s1_params = list(inspect.signature(_StrictRknn232.hybrid_quantization_step1).parameters.keys())
+    assert s1_params == ["self", "dataset", "rknn_batch_size", "proposal", "proposal_dataset_size", "custom_hybrid"]
+    with pytest.raises(TypeError):
+        _StrictRknn232().hybrid_quantization_step1(dataset="d.txt", custom_quantize_layers={})  # type: ignore[call-arg]
+
+    calib = tmp_path / "calib.txt"
+    calib.write_text("img0.jpg\n", encoding="utf-8")
+    out_hyb = tmp_path / "out_hyb.rknn"
+    cwd_before = Path.cwd()
+    convert_rknn(str(p), "rk3588", str(out_hyb), quantize="hybrid_score_fp16", calib_list=str(calib))
+    assert Path.cwd() == cwd_before and out_hyb.is_file()
+    step1 = dict(calls)["step1"]
+    assert step1["custom_hybrid"] == expected_pairs and step1["proposal"] is False and step1["dataset"] == str(calib.resolve())
+    assert "step2" in dict(calls) and "release" in dict(calls)
+
+    # Route C fp16_dfl6 & Route B int8_dfl6 paths (including one-command CLI --dfl6 --quantize fp16)
+    calls.clear()
+    out_fp16 = tmp_path / "out_fp16.rknn"
+    convert_rknn(str(p), "rk3576", str(out_fp16), quantize="fp16")
+    assert out_fp16.is_file() and dict(calls)["build"] == {"do_quantization": False, "dataset": None}
+
+    from tools import export_model as em_mod
+    calls.clear()
+    out_cli_fp16 = tmp_path / "out_cli_fp16.rknn"
+    monkeypatch.setattr(em_mod, "export_dfl6_onnx", lambda pt, out_onnx=None, imgsz=640: str(p))
+    monkeypatch.setattr(sys, "argv", ["export_model.py", "--weights", "best.pt", "--platform", "rk3576", "--dfl6", "--quantize", "fp16", "--out", str(out_cli_fp16)])
+    em_mod.main()
+    assert out_cli_fp16.is_file() and dict(calls)["build"] == {"do_quantization": False, "dataset": None}
+
+    calls.clear()
+    out_int8 = tmp_path / "out_int8.rknn"
+    convert_rknn(str(p), "rk3588", str(out_int8), quantize="int8", calib_list=str(calib), quant_algo="mmse")
+    assert out_int8.is_file() and dict(calls)["build"] == {"do_quantization": True, "dataset": str(calib.resolve())}
+    assert dict(calls)["config"]["quantized_algorithm"] == "mmse"
 
 
 @pytest.mark.parametrize("sample_name", ["fire_smoke_alert.mp4", "normal_scene.mp4"])
