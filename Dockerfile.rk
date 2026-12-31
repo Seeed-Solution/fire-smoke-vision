@@ -1,31 +1,42 @@
-FROM python:3.11-slim-bookworm
+# syntax=docker/dockerfile:1
+# ABI-matched multi-stage thin image for RK3576/RK3588 (Debian Bookworm Python 3.11).
+# Does NOT assume base-rk provides pip; installs only pyyaml>=6 & pillow>=10 in builder.
+ARG BASE_IMAGE=vb-base-rk:0.2.0
+ARG BUILDER_IMAGE=debian:bookworm-slim
+
+FROM ${BUILDER_IMAGE} AS deps
+ENV DEBIAN_FRONTEND=noninteractive
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends python3 python3-pip \
+    && python3 -m pip install --no-cache-dir --break-system-packages \
+       --target /opt/fs-deps \
+       "pyyaml>=6" \
+       "pillow>=10" \
+    && find /opt/fs-deps -type d -name __pycache__ -exec rm -rf {} + \
+    && chmod -R a+rX /opt/fs-deps \
+    && rm -rf /var/lib/apt/lists/*
+
+FROM ${BASE_IMAGE}
 
 ENV DEBIAN_FRONTEND=noninteractive \
     PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1 \
-    PYTHONPATH=/app
+    PYTHONPATH=/opt/vb/py:/opt/fs-deps:/app \
+    VB_ALLOW_FILE_DIR=/app/samples
 
-RUN apt-get update \
-    && apt-get install -y --no-install-recommends \
-       ca-certificates libglib2.0-0 \
-    && rm -rf /var/lib/apt/lists/*
+RUN groupadd -g 10001 firesmoke \
+    && useradd -u 10001 -g 10001 -M -s /usr/sbin/nologin firesmoke
 
-RUN pip install --no-cache-dir \
-    "numpy>=1.24" \
-    "pillow>=10" \
-    "pyyaml>=6" \
-    "opencv-python-headless>=4.8" \
-    "paho-mqtt>=2.0" \
-    "rknn-toolkit-lite2>=2.3"
+COPY --from=deps /opt/fs-deps /opt/fs-deps
 
 WORKDIR /app
-COPY fire_smoke_core ./fire_smoke_core
-COPY backends ./backends
-COPY tools ./tools
-COPY contracts ./contracts
-COPY ui ./ui
+COPY fire_smoke_app ./fire_smoke_app
+COPY fire_smoke_web ./fire_smoke_web
 COPY sensecraft_showcase ./sensecraft_showcase
+COPY contracts ./contracts
+COPY ui/manifest.json ./ui/manifest.json
 COPY samples ./samples
 COPY pyproject.toml ./pyproject.toml
 
-CMD ["python3", "ui/server.py", "--board", "/app/config.yaml", "--mqtt", "127.0.0.1"]
+ENTRYPOINT ["python3", "-m", "fire_smoke_app.launcher"]
+CMD ["--board", "/app/config.yaml"]

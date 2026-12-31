@@ -132,7 +132,7 @@
       </div>
     </div>
     <div class="controls">
-      <span id="status-badge" class="sc-status-badge sc-status-normal">NORMAL</span>
+      <span id="status-badge" class="sc-status-badge sc-status-disabled">CONNECTING</span>
       <button class="btn" id="lang-btn" onclick="toggleLang()">EN</button>
     </div>
   </header>
@@ -198,8 +198,14 @@
         yes: "是",
         no: "否",
         empty: "暂无检出目标",
+        summary_only: "摘要模式无逐框明细",
+        connecting: "CONNECTING",
+        stale: "STALE",
+        recovering: "RECOVERING",
+        degraded: "DEGRADED",
         offline: "连接中断",
         switching: "切换中...",
+        switch_timeout: "切源/恢复仍在进行，正在通过状态接口跟踪...",
         rtsp_apply: "接入 RTSP",
         rtsp_clear: "清除",
         rtsp_active: "当前 RTSP: ",
@@ -215,8 +221,14 @@
         yes: "YES",
         no: "NO",
         empty: "No detections",
+        summary_only: "Summary mode (no per-box details)",
+        connecting: "CONNECTING",
+        stale: "STALE",
+        recovering: "RECOVERING",
+        degraded: "DEGRADED",
         offline: "Offline",
         switching: "Switching...",
+        switch_timeout: "Switch/recovery still in progress; tracking via /api/state...",
         rtsp_apply: "Connect RTSP",
         rtsp_clear: "Clear",
         rtsp_active: "Active RTSP: ",
@@ -230,6 +242,8 @@
     let renderedSourcesKey = "";
     let pendingSwitch = null;
     let failCount = 0;
+    let stateReqSeq = 0;
+    let lastAppliedStateSeq = 0;
 
     function getByPath(obj, path) {
       return path.split(".").reduce((acc, k) => (acc && acc[k] !== undefined ? acc[k] : undefined), obj);
@@ -273,12 +287,26 @@
     }
 
     async function switchSource(name) {
+      const errEl = document.getElementById("rtsp-error");
+      errEl.textContent = "";
       pendingSwitch = name;
       updateSourceButtons(null, name);
       try {
-        await fetch("/api/switch?name=" + encodeURIComponent(name));
-      } catch (e) {}
-      refreshState();
+        const res = await fetch("/api/switch?name=" + encodeURIComponent(name));
+        if (res.status === 504) {
+          pendingSwitch = null;
+          errEl.textContent = STATIC_I18N[lang].switch_timeout;
+        } else if (!res.ok) {
+          pendingSwitch = null;
+          let msg = "HTTP " + res.status;
+          try { const d = await res.json(); if (d && d.error) msg = d.error; } catch (_) {}
+          errEl.textContent = msg;
+        }
+      } catch (e) {
+        pendingSwitch = null;
+        errEl.textContent = String(e);
+      }
+      await refreshState();
     }
 
     async function submitRtsp(ev) {
@@ -292,16 +320,27 @@
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ url: input.value.trim() })
         });
-        const data = await res.json();
+        if (res.status === 504) {
+          pendingSwitch = null;
+          errEl.textContent = STATIC_I18N[lang].switch_timeout;
+          await refreshState();
+          return;
+        }
+        let data = {};
+        try { data = await res.json(); } catch (_) {}
         if (!res.ok || !data.ok) {
+          pendingSwitch = null;
           errEl.textContent = data.error || ("HTTP " + res.status);
+          await refreshState();
           return;
         }
         input.value = "";
         pendingSwitch = data.active_source;
-        refreshState();
+        await refreshState();
       } catch (e) {
+        pendingSwitch = null;
         errEl.textContent = String(e);
+        await refreshState();
       }
     }
 
@@ -314,15 +353,26 @@
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ url: "" })
         });
-        const data = await res.json();
+        if (res.status === 504) {
+          pendingSwitch = null;
+          errEl.textContent = STATIC_I18N[lang].switch_timeout;
+          await refreshState();
+          return;
+        }
+        let data = {};
+        try { data = await res.json(); } catch (_) {}
         if (!res.ok || !data.ok) {
+          pendingSwitch = null;
           errEl.textContent = data.error || ("HTTP " + res.status);
+          await refreshState();
           return;
         }
         pendingSwitch = data.active_source;
-        refreshState();
+        await refreshState();
       } catch (e) {
+        pendingSwitch = null;
         errEl.textContent = String(e);
+        await refreshState();
       }
     }
 
@@ -362,17 +412,23 @@
     }
 
     async function refreshState() {
+      const reqSeq = ++stateReqSeq;
       try {
         const res = await fetch("/api/state");
         if (!res.ok) throw new Error("HTTP " + res.status);
         const data = await res.json();
+        if (reqSeq < lastAppliedStateSeq) return;
+        lastAppliedStateSeq = reqSeq;
         failCount = 0;
-        if (pendingSwitch && data.active_source === pendingSwitch) {
+        if (pendingSwitch && (data.active_source === pendingSwitch || !data.switch_in_progress)) {
           pendingSwitch = null;
         }
 
         const p = data.payload || {};
         const alarm = p.alarm || {};
+        const phase = data.runtime_phase || "running";
+        const freshness = data.state_freshness || (p.timestamp ? "live" : "stale");
+        const hasPayload = Boolean(p && p.alarm && p.timestamp);
         document.getElementById("backend-tag").textContent = data.backend_label || "";
         document.getElementById("meta-line").textContent = `${p.device_id || "--"} · ${data.infer_ms || 0} ms`;
 
@@ -393,7 +449,22 @@
         const badge = document.getElementById("status-badge");
         badge.className = "sc-status-badge";
         const st = (manifest && manifest.status) || {};
-        if (alarm.active) {
+        if (phase === "recovering") {
+          badge.classList.add("sc-status-warning");
+          badge.textContent = STATIC_I18N[lang].recovering;
+        } else if (phase === "degraded") {
+          badge.classList.add("sc-status-danger");
+          badge.textContent = STATIC_I18N[lang].degraded;
+        } else if (phase === "starting" || phase === "status_unavailable") {
+          badge.classList.add("sc-status-disabled");
+          badge.textContent = phase === "starting" ? STATIC_I18N[lang].connecting : STATIC_I18N[lang].stale;
+        } else if (freshness === "stale") {
+          badge.classList.add("sc-status-disabled");
+          badge.textContent = STATIC_I18N[lang].stale;
+        } else if (!hasPayload) {
+          badge.classList.add("sc-status-disabled");
+          badge.textContent = STATIC_I18N[lang].connecting;
+        } else if (alarm.active) {
           badge.classList.add("sc-status-danger");
           badge.textContent = (st.danger && st.danger[lang]) || "ALERT";
         } else if ((alarm.consecutive_hits || 0) > 0) {
@@ -406,29 +477,41 @@
 
         const tbody = document.getElementById("det-tbody");
         const dets = p.detections || [];
-        tbody.innerHTML = dets.length
-          ? dets.map(d => `
-              <tr>
-                <td class="sc-mono">${d.slot}</td>
-                <td>${labelText(d.label)}</td>
-                <td class="sc-mono">${Number(d.confidence).toFixed(2)}</td>
-                <td class="sc-mono">${Number(d.cx_pct).toFixed(1)}%, ${Number(d.cy_pct).toFixed(1)}%</td>
-              </tr>
-            `).join("")
-          : `<tr><td colspan="4" style="color:var(--sc-color-text-tertiary);text-align:center;">${STATIC_I18N[lang].empty}</td></tr>`;
+        if (data.detections_available === false) {
+          tbody.innerHTML = `<tr><td colspan="4" style="color:var(--sc-color-text-tertiary);text-align:center;">${STATIC_I18N[lang].summary_only}</td></tr>`;
+        } else {
+          tbody.innerHTML = dets.length
+            ? dets.map(d => `
+                <tr>
+                  <td class="sc-mono">${d.slot}</td>
+                  <td>${labelText(d.label)}</td>
+                  <td class="sc-mono">${Number(d.confidence).toFixed(2)}</td>
+                  <td class="sc-mono">${Number(d.cx_pct).toFixed(1)}%, ${Number(d.cy_pct).toFixed(1)}%</td>
+                </tr>
+              `).join("")
+            : `<tr><td colspan="4" style="color:var(--sc-color-text-tertiary);text-align:center;">${STATIC_I18N[lang].empty}</td></tr>`;
+        }
+
+        const rtspDisabled = Boolean(data.env_rtsp_override);
+        document.getElementById("rtsp-input").disabled = rtspDisabled;
+        document.querySelectorAll("#rtsp-form button").forEach(b => { b.disabled = rtspDisabled; });
 
         updateSourceButtons(data.sources || [], data.active_source);
         const rtspHint = document.getElementById("rtsp-hint");
         rtspHint.textContent = data.rtsp_url_redacted
           ? STATIC_I18N[lang].rtsp_active + data.rtsp_url_redacted
           : "";
-        document.getElementById("source-error").textContent = data.source_error || "";
+        const originNote = data.recovery_origin && data.recovery_origin !== "normal" ? ` [${data.recovery_origin}]` : "";
+        document.getElementById("source-error").textContent = (data.source_error || "") + originNote;
       } catch (e) {
+        if (reqSeq < lastAppliedStateSeq) return;
+        lastAppliedStateSeq = reqSeq;
         failCount += 1;
-        if (failCount >= 4) {
+        pendingSwitch = null;
+        if (failCount >= 1) {
           const badge = document.getElementById("status-badge");
           badge.className = "sc-status-badge sc-status-disabled";
-          badge.textContent = STATIC_I18N[lang].offline;
+          badge.textContent = failCount >= 4 ? STATIC_I18N[lang].offline : STATIC_I18N[lang].stale;
         }
       }
     }
