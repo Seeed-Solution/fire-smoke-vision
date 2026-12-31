@@ -10,16 +10,20 @@ import sys
 import tempfile
 import threading
 import time
+import types
 from typing import Any
 
 import jsonschema
 import pytest
+import yaml
 
-from fire_smoke_app.app import AlertPublisher, FireSmokeApp
+from backends import onnx_yolo, rknn_yolo, trt_yolo
+from fire_smoke_app.app import CLASS_LABELS, AlertPublisher, FireSmokeApp
 from fire_smoke_app.launcher import FireSmokeLauncher
 from fire_smoke_app.threshold import to_f32
 from fire_smoke_web.mqtt_client import AlertStateStore
 from tests._vb_env import ensure_vision_base
+from tools.prepare_data import prepare_dfire
 
 ROOT = Path(__file__).resolve().parents[1]
 SCHEMA = json.loads((ROOT / "contracts" / "alert.v1.schema.json").read_text(encoding="utf-8"))
@@ -109,6 +113,51 @@ def test_isolated_import_no_http_no_pil_and_init_starts_zero_threads() -> None:
     assert out.strip() == "OK"
 
 
+def test_class_labels_match_dfire_order_across_repo(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """D-Fire weights emit 0=smoke, 1=fire: app, every backend, and the training data.yaml MUST agree."""
+    expected = {0: "smoke", 1: "fire"}
+    assert CLASS_LABELS == expected
+    for backend in (onnx_yolo, rknn_yolo, trt_yolo):
+        assert backend.DEFAULT_CLASSES == CLASS_LABELS, backend.__name__
+
+    def _fake_download(*, local_dir: str, **_: Any) -> None:
+        for split in ("train", "val"):
+            (Path(local_dir) / split / "images").mkdir(parents=True)
+
+    monkeypatch.setitem(sys.modules, "huggingface_hub", types.SimpleNamespace(snapshot_download=_fake_download))
+    assert yaml.safe_load(prepare_dfire(tmp_path).read_text(encoding="utf-8"))["names"] == expected
+
+    fixture = (ROOT / "tests" / "fixtures" / "valid_alerts.jsonl").read_text(encoding="utf-8")
+    fixture_dets = [d for ln in fixture.splitlines() if ln.strip() for d in json.loads(ln)["detections"]]
+    assert fixture_dets and all(d["label"] == expected[d["class_id"]] for d in fixture_dets)
+
+
+@pytest.mark.parametrize(("class_id", "label", "smoke_count", "fire_count"), [(0, "smoke", 1, 0), (1, "fire", 0, 1)])
+def test_class_id_counts_in_health_and_published_alert(class_id: int, label: str, smoke_count: int, fire_count: int) -> None:
+    fake_mqtt = _FakeMqtt()
+    app = FireSmokeApp()
+    app.configure(
+        {
+            "instance_id": "iid-cls", "publish_hz": 100.0, "preview_stream_id": "cam-01",
+            "mqtt": {"enabled": True, "host": "127.0.0.1", "port": 1883, "topic_prefix": "vision/fire-smoke"},
+            "mqtt_client_factory": lambda **kw: fake_mqtt,
+        },
+        "rk3588-dev",
+    )
+    try:
+        app.on_frame(_FakeCtx(0, "cam-01"), _make_frame(1, 1000.0, [_make_det(class_id)]))
+        health = app.health()
+        assert (health["smoke_count"], health["fire_count"]) == (smoke_count, fire_count)
+        deadline = time.monotonic() + 2.0
+        while not fake_mqtt.sent and time.monotonic() < deadline:
+            time.sleep(0.01)
+        payload = fake_mqtt.sent[-1][1]
+        assert (payload["alarm"]["smoke_count"], payload["alarm"]["fire_count"]) == (smoke_count, fire_count)
+        assert [(d["class_id"], d["label"]) for d in payload["detections"]] == [(class_id, label)]
+    finally:
+        app.close()
+
+
 def test_analyzers_spec_debounce_m04_counterexamples_and_truncation() -> None:
     """Verify M04 future-flip isolation, stale-frame drop, non-empty clear hits, and <=16/4096B truncation."""
     ensure_vision_base()
@@ -157,7 +206,7 @@ def test_analyzers_spec_debounce_m04_counterexamples_and_truncation() -> None:
         # 4. M04 counterexample C: empty frame 12 followed by stale fire frame 8 MUST drop frame 8 untouched!
         app.on_frame(ctx, _make_frame(12, 2200.0, []))
         assert app.health()["last_frame_seq"] == 12 and app.health()["fire_count"] == 0
-        app.on_frame(ctx, _make_frame(8, 1800.0, [_make_det(0, 0.95, (1.0, 5.0, 5.0))]))
+        app.on_frame(ctx, _make_frame(8, 1800.0, [_make_det(1, 0.95, (1.0, 5.0, 5.0))]))
         h = app.health()
         assert h["last_frame_seq"] == 12 and h["fire_count"] == 0 and app.dropped_stale_frames == 1
 
@@ -170,7 +219,7 @@ def test_analyzers_spec_debounce_m04_counterexamples_and_truncation() -> None:
         last_p = fake_mqtt.sent[-1][1]
         jsonschema.validate(last_p, SCHEMA)
         assert len(json.dumps(last_p, separators=(",", ":")).encode("utf-8")) <= 4096
-        assert last_p["alarm"]["fire_count"] == 13 and last_p["alarm"]["smoke_count"] == 12
+        assert last_p["alarm"]["smoke_count"] == 13 and last_p["alarm"]["fire_count"] == 12
         assert len(last_p["detections"]) <= 16 and last_p["detections_truncated"] is True and last_p["total_detections"] == 25
     finally:
         app.close()
@@ -274,6 +323,66 @@ def test_m03_async_mqtt_connect_shared_close_budget_and_m05_store_semantics() ->
     assert st_exp["resynced"] == 0 and st_exp["dropped_ttl"] >= 1 and len(reconn_cli.sent) == 0
 
 
+@pytest.mark.parametrize("lwt_first", [True, False])
+@pytest.mark.parametrize("interrupt", [lambda s: None, lambda s: s.sync_instance(""), lambda s: s.clear_display()], ids=["none", "empty_id", "clear_display"])
+def test_f3_offline_status_survives_same_instance_and_resets_on_new_one(interrupt: Any, lwt_first: bool) -> None:
+    """An empty id or a short outage must not lose instance A's LWT; only a different instance B starts clean."""
+    ids = {"expected_device_id": "d", "expected_stream_id": "cam-01"}
+    store = AlertStateStore()
+
+    def _times() -> tuple[int, float]:
+        return store._vb_status_ts, store._vb_status_mono
+
+    def _status(online: bool, ts: int, now_mono: float) -> bool:
+        return store.ingest_vb_status({"schema": "vb.status/1", "device_id": "d", "session_id": "sess-a", "online": online, "timestamp": ts}, **ids, now_mono=now_mono)
+
+    def _alert(iid: str, seq: int) -> bool:
+        msg = {
+            "schema": "fire_smoke.alert/1", "device_id": "d", "stream_id": "cam-01", "instance_id": iid,
+            "seq": seq, "timestamp": 1000, "frame_width": 640, "frame_height": 480,
+            "alarm": {"active": False, "fire_count": 0, "smoke_count": 0, "max_confidence": 0.0, "consecutive_hits": 0}, "detections": [],
+        }
+        return store.ingest_alert(msg, **ids, expected_instance_id=iid, now_mono=10.0)
+
+    def _freshness(iid: str) -> str:
+        return store.snapshot(instance_id=iid, stream_id="cam-01", ttl_s=5.0, now_mono=10.1)[1]
+
+    def _go_offline(online_times: tuple[int, float], lwt_mono: float) -> None:
+        """Deliver the LWT and the interruption in the chosen order, checking both status times at every step."""
+        offline_times = (online_times[0], lwt_mono)  # an LWT carries its older connect time, so the latest timestamp is kept
+        assert _times() == online_times
+        if lwt_first:
+            assert _status(False, 900, lwt_mono) and _times() == offline_times
+        before = _times()
+        interrupt(store)
+        assert _times() == before == (offline_times if lwt_first else online_times)
+        if not lwt_first:
+            assert _status(False, 900, lwt_mono)
+        assert _times() == offline_times
+
+    store.sync_instance("A")
+    assert _status(True, 1000, 1.0) and _alert("A", 1) and _freshness("A") == "live"
+    _go_offline((1000, 1.0), lwt_mono=2.0)
+    store.sync_instance("A")
+    assert _times() == (1000, 2.0)
+    assert _alert("A", 1) is False  # replayed seq is still rejected
+    assert _alert("A", 2) and _freshness("A") == "stale"
+    assert _status(True, 1000, 3.0) is False and _freshness("A") == "stale"  # replayed pre-offline heartbeat
+    assert _times() == (1000, 2.0)  # a rejected status changes neither time
+    assert _status(True, 2000, 4.0) and _freshness("A") == "live"
+
+    _go_offline((2000, 4.0), lwt_mono=5.0)
+    assert store._vb_status_ts > 0 and store._vb_status_mono > 0.0
+    store.sync_instance("B")
+    assert _times() == (0, 0.0)
+    assert _alert("B", 1) and _freshness("B") == "live"
+
+    assert _status(True, 3000, 6.0) and _times() == (3000, 6.0)
+    assert store._vb_status_ts > 0 and store._vb_status_mono > 0.0
+    store.clear_all()
+    assert _times() == (0, 0.0)
+
+
 class _LoopbackMqttStub:
     """Minimal loopback TCP MQTT 3.1.1 protocol stub (CONNACK + QoS1 PUBACK + wire PUBLISH decoder)."""
 
@@ -285,6 +394,8 @@ class _LoopbackMqttStub:
         self.port = self.srv.getsockname()[1]
         self.received: list[tuple[str, int, dict[str, Any], float]] = []
         self.recv_evt = threading.Event()
+        self.subscribed: list[str] = []
+        self.disconnects = 0
         self._stop = threading.Event()
         self._mu = threading.Lock()
         self._conns: list[socket.socket] = []
@@ -353,9 +464,14 @@ class _LoopbackMqttStub:
                         with self._mu:
                             self.received.append((topic, qos, payload, time.monotonic()))
                         self.recv_evt.set()
+                    elif ptype == 8:  # SUBSCRIBE (single filter) -> SUBACK with the requested QoS
+                        tlen = struct.unpack_from(">H", body, 2)[0]
+                        conn.sendall(bytes([0x90, 0x03]) + body[:2] + body[-1:])
+                        self.subscribed.append(body[4 : 4 + tlen].decode("utf-8"))
                     elif ptype == 12:  # PINGREQ -> PINGRESP
                         conn.sendall(bytes([0xD0, 0x00]))
                     elif ptype == 14:  # DISCONNECT
+                        self.disconnects += 1
                         return
         except OSError:
             pass
@@ -556,7 +672,7 @@ def test_b2_real_shard_interleavings_m2_distinct_client_ids_and_eviction(tmp_pat
         e2e_ms_9 = (pkts_9[-1][3] - t_submit_9) * 1000.0
         budget = shard.hook_budget_status()
         assert 0.0 <= hook_ms_9 < 500.0 and 0.0 < e2e_ms_9 < 2000.0 and "on_frame" in budget["by_method"]
-        shard._on_frame(0, _make_frame(8, 1080.0, [_make_det(0, 0.99, (1.0, 6.0, 6.0))]))
+        shard._on_frame(0, _make_frame(8, 1080.0, [_make_det(1, 0.99, (1.0, 6.0, 6.0))]))
         assert done_8.wait(2.0)
         assert app.health()["last_frame_seq"] == 9 and app.health()["fire_count"] == 0 and app.dropped_stale_frames >= 1
 

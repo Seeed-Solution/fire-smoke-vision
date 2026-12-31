@@ -127,9 +127,9 @@ def test_three_column_legacy_vs_native_threshold_parity(conf_thr: float) -> None
         cols = eval_legacy_three_columns(score, conf_thr)
         assert cols["native_strict"] is expected_native, f"{name}@{conf_thr}"
         assert is_valid_score_f32(score, conf_thr) is expected_native
-        decoded = decode_yolo_head(_single_yolo_out(score), {0: "fire", 1: "smoke"}, 640, 640, 1.0, (0.0, 0.0), conf_thr)
+        decoded = decode_yolo_head(_single_yolo_out(score), {0: "smoke", 1: "fire"}, 640, 640, 1.0, (0.0, 0.0), conf_thr)
         assert (len(decoded) == 1) is cols["yolo_decode"]
-        direct_box = DetectionBox(0, "fire", score, 10.0, 10.0, 50.0, 50.0)
+        direct_box = DetectionBox(0, "smoke", score, 10.0, 10.0, 50.0, 50.0)
         alarm_direct = TemporalDebouncer(1, 1, conf_thr).update([direct_box], 1.0)
         alarm_chain = TemporalDebouncer(1, 1, conf_thr).update(decoded, 1.0)
         assert alarm_direct.active is cols["smoother_direct"]
@@ -287,12 +287,12 @@ def test_b02_three_boards_decoder_m07_m08_validation_and_real_vb_load(tmp_path: 
                     model_path=board_cfg["model_path"], use_vb_loader=False,
                 )
 
-    # Known-tensor decode contract: 2-class yolov8 single head decodes class 0 (fire) & 1 (smoke) cleanly (not YOLOX 5+nc!)
+    # Known-tensor decode contract: 2-class yolov8 single head decodes class 0 (smoke) & 1 (fire) cleanly (not YOLOX 5+nc!)
     head_2cls = np.zeros((1, 6, 2), dtype=np.float32)
-    head_2cls[0, :, 0] = [200.0, 200.0, 80.0, 80.0, 0.90, 0.05]  # fire
-    head_2cls[0, :, 1] = [400.0, 300.0, 60.0, 60.0, 0.05, 0.80]  # smoke
-    dets = decode_yolo_head(head_2cls, {0: "fire", 1: "smoke"}, 640, 640, 1.0, (0.0, 0.0), 0.35)
-    assert [(d.label, round(d.confidence, 2)) for d in dets] == [("fire", 0.90), ("smoke", 0.80)]
+    head_2cls[0, :, 0] = [200.0, 200.0, 80.0, 80.0, 0.90, 0.05]  # smoke
+    head_2cls[0, :, 1] = [400.0, 300.0, 60.0, 60.0, 0.05, 0.80]  # fire
+    dets = decode_yolo_head(head_2cls, {0: "smoke", 1: "fire"}, 640, 640, 1.0, (0.0, 0.0), 0.35)
+    assert [(d.label, round(d.confidence, 2)) for d in dets] == [("smoke", 0.90), ("fire", 0.80)]
 
     # Negative: top-level plugins, missing decoder, yolox decoder, bad debounce configs, nms!=0.45, options.transport
     valid = _make_vb_cfg(0.35)

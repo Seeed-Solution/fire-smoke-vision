@@ -8,6 +8,7 @@ import json
 import math
 import os
 from pathlib import Path
+import signal
 import socket
 import stat
 import struct
@@ -662,6 +663,18 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--port", type=int, default=8082)
     ap.add_argument("--ipc-dir", default=os.environ.get("FIRE_SMOKE_IPC_DIR", DEFAULT_IPC_DIR))
     args = ap.parse_args(argv)
+
+    srv: _BoundedWebServer | None = None
+
+    def _on_sig(_signum: int, _frame: Any) -> None:
+        if srv is None:
+            raise SystemExit(0)
+        # shutdown() blocks until serve_forever() returns, so it must not run on the main thread
+        threading.Thread(target=srv.shutdown, name="fs-web-stop", daemon=True).start()
+
+    # As container PID 1 the default SIGTERM action is ignored, so handlers must be explicit
+    signal.signal(signal.SIGTERM, _on_sig)
+    signal.signal(signal.SIGINT, _on_sig)
 
     board_cfg = yaml.safe_load(Path(args.board).read_text(encoding="utf-8"))
     manifest = json.loads((ROOT / "ui" / "manifest.json").read_text(encoding="utf-8"))

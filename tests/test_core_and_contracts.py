@@ -14,7 +14,7 @@ from fire_smoke_core import BatchPublisher, DetectionBox, TemporalDebouncer, bui
 
 def test_debouncer_suppresses_transient_and_activates_on_window():
     deb = TemporalDebouncer(window_size=5, min_hits=3, min_confidence=0.4, cooldown_s=2.0)
-    fire = [DetectionBox(0, "fire", 0.8, 10, 10, 50, 50)]
+    fire = [DetectionBox(1, "fire", 0.8, 10, 10, 50, 50)]
 
     assert deb.update(fire, 0.0).active is False
     assert deb.update([], 0.2).active is False
@@ -31,8 +31,8 @@ def test_debouncer_suppresses_transient_and_activates_on_window():
 def test_payload_contract_and_rate_limit():
     deb = TemporalDebouncer(window_size=3, min_hits=1)
     dets = [
-        DetectionBox(0, "fire", 0.9, 100, 100, 200, 200),
-        DetectionBox(1, "smoke", 0.7, 300, 100, 400, 200),
+        DetectionBox(1, "fire", 0.9, 100, 100, 200, 200),
+        DetectionBox(0, "smoke", 0.7, 300, 100, 400, 200),
     ]
     alarm = deb.update(dets, 1.0)
     payload = build_payload("orin-nx-01", "cam-01", 1280, 720, dets, alarm, timestamp_ms=1000)
@@ -60,21 +60,21 @@ def test_yolo_head_decode_and_transposed_parity():
     # Synthetic [1, 6, 4] and transposed [1, 4, 6] heads must produce identical boxes
     head = np.zeros((1, 6, 4), dtype=np.float32)
     head[0, :4, 0] = [320.0, 320.0, 100.0, 100.0]
-    head[0, 4, 0] = 0.92  # fire
+    head[0, 4, 0] = 0.92  # smoke
     head[0, :4, 1] = [322.0, 322.0, 98.0, 98.0]
-    head[0, 4, 1] = 0.70  # overlapping fire -> suppressed by NMS
+    head[0, 4, 1] = 0.70  # overlapping smoke -> suppressed by NMS
     head[0, :4, 2] = [100.0, 100.0, 40.0, 60.0]
-    head[0, 5, 2] = 0.65  # smoke
+    head[0, 5, 2] = 0.65  # fire
 
-    classes = {0: "fire", 1: "smoke"}
+    classes = {0: "smoke", 1: "fire"}
     res_a = decode_yolo_head(head, classes, 640, 640, scale=1.0, pad=(0.0, 0.0))
     res_b = decode_yolo_head(head.transpose(0, 2, 1), classes, 640, 640, scale=1.0, pad=(0.0, 0.0))
     assert res_a == res_b
-    assert [d.label for d in res_a] == ["fire", "smoke"]
+    assert [d.label for d in res_a] == ["smoke", "fire"]
 
 
 def test_read_plan_strips_ultralytics_header(tmp_path):
-    meta = json.dumps({"imgsz": [640, 640], "names": {"0": "fire"}}).encode("utf-8")
+    meta = json.dumps({"imgsz": [640, 640], "names": {"0": "smoke", "1": "fire"}}).encode("utf-8")
     raw_plan = b"TRTPLAN_MAGIC_BYTES"
     eng = tmp_path / "model.engine"
     eng.write_bytes(len(meta).to_bytes(4, "little") + meta + raw_plan)

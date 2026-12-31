@@ -104,44 +104,45 @@ class AlertStateStore:
         self._vb_status_mono: float = 0.0
         self._infer_ms_p50: float = 0.0
         self._active_instance_id: str = ""
+        # Last non-empty instance; survives the "" phase of a switch and transient UDS outages
+        self._last_instance_id: str = ""
         self.rejected_count = 0
 
+    def _reset_vb_status_locked(self) -> None:
+        self._vb_online = None
+        self._vb_session_id = None
+        self._vb_status_ts = 0
+        self._vb_status_mono = 0.0
+        self._infer_ms_p50 = 0.0
+
     def sync_instance(self, instance_id: str) -> None:
-        """Update active instance; preserve same-generation _max_seen_seq across transient outage (M05)."""
+        """Update active instance; an empty id only clears alerts, so same-gen seq and vb status survive (M05)."""
         with self._mu:
             if instance_id != self._active_instance_id:
                 self._active_instance_id = instance_id
                 self._alerts = {k: v for k, v in self._alerts.items() if instance_id and k[0] == instance_id}
                 if instance_id:
+                    if self._last_instance_id and instance_id != self._last_instance_id:
+                        # The replaced instance's online=false must not keep the new one stale until its first heartbeat
+                        # (_retired_sessions is kept: late messages from sessions already replaced stay rejected)
+                        self._reset_vb_status_locked()
+                    self._last_instance_id = instance_id
                     # Only drop progress records belonging to OTHER (retired) generations
                     self._max_seen_seq = {k: v for k, v in self._max_seen_seq.items() if k[0] == instance_id}
-                else:
-                    self._vb_online = None
-                    self._vb_session_id = None
-                    self._retired_sessions.clear()
-                    self._vb_status_ts = 0
-                    self._infer_ms_p50 = 0.0
 
     def clear_display(self) -> None:
-        """Clear display cache on transient UDS outage WITHOUT forgetting same-gen max seen seq (M05)."""
+        """Clear display cache on transient UDS outage WITHOUT forgetting same-gen max seen seq or vb status (M05)."""
         with self._mu:
             self._alerts.clear()
-            self._vb_online = None
-            self._vb_session_id = None
-            self._retired_sessions.clear()
-            self._vb_status_ts = 0
-            self._infer_ms_p50 = 0.0
             self._active_instance_id = ""
 
     def clear_all(self) -> None:
         with self._mu:
             self._alerts.clear()
             self._max_seen_seq.clear()
-            self._vb_online = None
-            self._vb_session_id = None
+            self._last_instance_id = ""
+            self._reset_vb_status_locked()
             self._retired_sessions.clear()
-            self._vb_status_ts = 0
-            self._infer_ms_p50 = 0.0
             self._active_instance_id = ""
 
     def ingest_alert(

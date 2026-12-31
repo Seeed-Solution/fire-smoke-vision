@@ -3,10 +3,13 @@ from __future__ import annotations
 
 import io
 import json
+import os
 from pathlib import Path
+import signal
 import socket
 import struct
 import subprocess
+import sys
 import threading
 import time
 import urllib.error
@@ -18,6 +21,8 @@ import pytest
 from fire_smoke_app.state_io import SENSITIVE_QUERY_KEYS, redact_url
 from fire_smoke_web.mqtt_client import AlertStateStore, validate_alert_message
 from fire_smoke_web.server import FireSmokeWebApp, PREVIEW_MAGIC, create_web_server
+from tests._vb_env import ensure_vision_base
+from tests.test_vb_fire_smoke_app_events import _LoopbackMqttStub
 from tests.test_vb_fire_smoke_launcher import BOARD_CFG, _make_harness
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -176,6 +181,51 @@ def test_m02_web_concurrent_status_barrier_and_disabled_mqtt_freshness(tmp_path:
         assert w_nm.get_api_state(now_wall_ms=20000)["state_freshness"] == "stale"
     finally:
         l_nm.stop()
+
+
+@pytest.mark.parametrize("sig", [signal.SIGTERM, signal.SIGINT])
+def test_web_main_exits_zero_on_signal_and_disconnects_mqtt(tmp_path: Path, sig: signal.Signals) -> None:
+    """F4: a real server process stops promptly with code 0, even with a client connection still open."""
+    ensure_vision_base()
+    import vision_base
+
+    board = tmp_path / "config.yaml"
+    board.write_text(json.dumps(BOARD_CFG), encoding="utf-8")
+    broker = _LoopbackMqttStub()
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+    env = {
+        **os.environ, "MQTT_HOST": "127.0.0.1", "MQTT_PORT": str(broker.port),
+        "PYTHONPATH": os.pathsep.join([str(ROOT), str(Path(vision_base.__file__).parents[1]), os.environ.get("PYTHONPATH", "")]),
+    }
+    cmd = [sys.executable, "-m", "fire_smoke_web.server", "--board", str(board), "--host", "127.0.0.1", "--port", str(port), "--ipc-dir", str(tmp_path)]
+    proc = subprocess.Popen(cmd, cwd=ROOT, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    try:
+        deadline = time.monotonic() + 10.0
+        while time.monotonic() < deadline and proc.poll() is None:
+            try:
+                if len(broker.subscribed) == 2 and _http_req(port, "GET", "/api/manifest")[0] == 200:
+                    break
+            except OSError:
+                pass
+            time.sleep(0.05)
+        else:
+            raise AssertionError(f"server not ready: subscribed={broker.subscribed}, returncode={proc.poll()}")
+        with socket.create_connection(("127.0.0.1", port), timeout=2.0):
+            proc.send_signal(sig)
+            out, _ = proc.communicate(timeout=6.0)
+        assert proc.returncode == 0, out
+        assert "Traceback" not in out
+        deadline = time.monotonic() + 1.0
+        while not broker.disconnects and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert broker.disconnects == 1
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+        broker.close()
 
 
 def test_m06_preview_full_metadata_validation_pixel_scaling_and_concurrency(tmp_path: Path) -> None:
