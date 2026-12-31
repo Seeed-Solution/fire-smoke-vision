@@ -112,6 +112,7 @@ class AlertStateStore:
         self._vb_online = None
         self._vb_session_id = None
         self._vb_status_ts = 0
+        self._vb_status_mono = 0.0
         self._infer_ms_p50 = 0.0
 
     def sync_instance(self, instance_id: str) -> None:

@@ -359,8 +359,13 @@ def test_f3_offline_status_survives_same_instance_and_resets_on_new_one(interrup
     assert _status(True, 2000) and _freshness("A") == "live"
 
     _go_offline()
+    assert store._vb_status_mono > 0.0
     store.sync_instance("B")
+    assert store._vb_status_mono == 0.0
     assert _alert("B", 1) and _freshness("B") == "live"
+    assert _status(True, 3000) and store._vb_status_mono > 0.0
+    store.clear_all()
+    assert store._vb_status_mono == 0.0
 
 
 class _LoopbackMqttStub:
