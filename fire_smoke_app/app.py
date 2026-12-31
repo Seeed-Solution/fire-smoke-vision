@@ -22,7 +22,7 @@ from .threshold import extract_stream_analyzers
 
 log = logging.getLogger("fire_smoke_app")
 
-CLASS_LABELS = {0: "fire", 1: "smoke"}
+CLASS_LABELS = {0: "smoke", 1: "fire"}  # D-Fire weight order; must match backends DEFAULT_CLASSES
 PREVIEW_MAGIC = b"FSPRV01\x00"
 MAX_ALERT_BOXES = 16
 MAX_ALERT_BYTES = 4096
