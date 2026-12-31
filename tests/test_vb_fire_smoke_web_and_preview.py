@@ -210,6 +210,8 @@ def test_web_main_exits_zero_on_signal_and_disconnects_mqtt(tmp_path: Path, sig:
             except OSError:
                 pass
             time.sleep(0.05)
+        else:
+            raise AssertionError(f"server not ready: subscribed={broker.subscribed}, returncode={proc.poll()}")
         with socket.create_connection(("127.0.0.1", port), timeout=2.0):
             proc.send_signal(sig)
             out, _ = proc.communicate(timeout=6.0)

@@ -306,27 +306,6 @@ def test_m03_async_mqtt_connect_shared_close_budget_and_m05_store_semantics() ->
     assert store.ingest_alert({**alert, "seq": 6, "timestamp": 2000}, expected_device_id="d", expected_stream_id="cam-01", expected_instance_id="iid-m05", now_mono=100.0) is True
     assert store.snapshot(instance_id="iid-m05", stream_id="cam-01", ttl_s=5.0, now_mono=101.0)[1] == "live"
 
-    # F3: the old instance's online=false must not keep the new instance stale, whether or not "" / an outage was seen in between
-    ids = {"expected_device_id": "d", "expected_stream_id": "cam-01"}
-    offline = {"schema": "vb.status/1", "device_id": "d", "session_id": "sess-old", "online": False, "timestamp": 1000}
-    for between in (lambda s: None, lambda s: s.sync_instance(""), lambda s: s.clear_display()):
-        sw = AlertStateStore()
-        sw.sync_instance("iid-old")
-        assert sw.ingest_vb_status({**offline, "online": True}, **ids) is True
-        between(sw)
-        assert sw.ingest_vb_status(offline, **ids) is True
-        sw.sync_instance("iid-new")
-        new_alert = {**alert, "instance_id": "iid-new", "seq": 1}
-        assert sw.ingest_alert(new_alert, **ids, expected_instance_id="iid-new", now_mono=10.0) is True
-        assert sw.snapshot(instance_id="iid-new", stream_id="cam-01", ttl_s=5.0, now_mono=10.1)[1] == "live"
-        # Same instance: its own LWT still wins, also across a repeated sync and a transient outage
-        assert sw.ingest_vb_status({**offline, "session_id": "sess-new", "online": True, "timestamp": 2000}, **ids) is True
-        between(sw)
-        assert sw.ingest_vb_status({**offline, "session_id": "sess-new", "timestamp": 1900}, **ids) is True
-        sw.sync_instance("iid-new")
-        assert sw.ingest_alert({**new_alert, "seq": 2}, **ids, expected_instance_id="iid-new", now_mono=11.0) is True
-        assert sw.snapshot(instance_id="iid-new", stream_id="cam-01", ttl_s=5.0, now_mono=11.1)[1] == "stale"
-
     # M05 publisher: reconnect after offline_resync_s MUST NOT reset age of an already-expired record!
     reconn_cli = _FakeMqtt(connected=False)
     pub_exp = AlertPublisher(host="127.0.0.1", port=1883, client_id="cid-exp", topic_prefix="t", mqtt_client_factory=lambda **kw: reconn_cli, ttl_s=0.06, offline_resync_s=0.08)
@@ -342,6 +321,46 @@ def test_m03_async_mqtt_connect_shared_close_budget_and_m05_store_semantics() ->
         time.sleep(0.01)
     st_exp = pub_exp.close(drain_timeout_s=0.5)
     assert st_exp["resynced"] == 0 and st_exp["dropped_ttl"] >= 1 and len(reconn_cli.sent) == 0
+
+
+@pytest.mark.parametrize("lwt_first", [True, False])
+@pytest.mark.parametrize("interrupt", [lambda s: None, lambda s: s.sync_instance(""), lambda s: s.clear_display()], ids=["none", "empty_id", "clear_display"])
+def test_f3_offline_status_survives_same_instance_and_resets_on_new_one(interrupt: Any, lwt_first: bool) -> None:
+    """An empty id or a short outage must not lose instance A's LWT; only a different instance B starts clean."""
+    ids = {"expected_device_id": "d", "expected_stream_id": "cam-01"}
+    store = AlertStateStore()
+
+    def _status(online: bool, ts: int) -> bool:
+        return store.ingest_vb_status({"schema": "vb.status/1", "device_id": "d", "session_id": "sess-a", "online": online, "timestamp": ts}, **ids)
+
+    def _alert(iid: str, seq: int) -> bool:
+        msg = {
+            "schema": "fire_smoke.alert/1", "device_id": "d", "stream_id": "cam-01", "instance_id": iid,
+            "seq": seq, "timestamp": 1000, "frame_width": 640, "frame_height": 480,
+            "alarm": {"active": False, "fire_count": 0, "smoke_count": 0, "max_confidence": 0.0, "consecutive_hits": 0}, "detections": [],
+        }
+        return store.ingest_alert(msg, **ids, expected_instance_id=iid, now_mono=10.0)
+
+    def _freshness(iid: str) -> str:
+        return store.snapshot(instance_id=iid, stream_id="cam-01", ttl_s=5.0, now_mono=10.1)[1]
+
+    def _go_offline() -> None:
+        steps = [lambda: _status(False, 900), lambda: interrupt(store)]
+        for step in steps if lwt_first else reversed(steps):
+            step()
+
+    store.sync_instance("A")
+    assert _status(True, 1000) and _alert("A", 1) and _freshness("A") == "live"
+    _go_offline()
+    store.sync_instance("A")
+    assert _alert("A", 1) is False  # replayed seq is still rejected
+    assert _alert("A", 2) and _freshness("A") == "stale"
+    assert _status(True, 1000) is False and _freshness("A") == "stale"  # replayed pre-offline heartbeat
+    assert _status(True, 2000) and _freshness("A") == "live"
+
+    _go_offline()
+    store.sync_instance("B")
+    assert _alert("B", 1) and _freshness("B") == "live"
 
 
 class _LoopbackMqttStub:
